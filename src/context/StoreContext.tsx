@@ -43,6 +43,7 @@ export interface ToastMessage {
 
 export interface SupabaseStatus {
   checked: boolean;
+  backendReachable: boolean;
   configured: boolean;
   schemaReady: boolean;
   aiConfigured: boolean;
@@ -244,6 +245,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [supabaseStatus, setSupabaseStatus] = useState<SupabaseStatus>({
     checked: false,
+    backendReachable: true,
     configured: false,
     schemaReady: false,
     aiConfigured: false,
@@ -282,12 +284,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setSupabaseStatus((prev) => ({
         ...prev,
         checked: true,
+        backendReachable: true,
         configured: Boolean(info.supabaseConfigured),
         schemaReady: Boolean(info.schemaReady),
         aiConfigured: Boolean(info.aiConfigured),
       }));
     } catch {
-      setSupabaseStatus((prev) => ({ ...prev, checked: true }));
+      setSupabaseStatus((prev) => ({
+        ...prev,
+        checked: true,
+        backendReachable: false,
+      }));
     }
   }, []);
 

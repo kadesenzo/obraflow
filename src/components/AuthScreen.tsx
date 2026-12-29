@@ -129,14 +129,14 @@ export function AuthScreen() {
             </button>
           </div>
 
-          {/* Supabase Connection Notice */}
-          {supabaseStatus.checked && !supabaseStatus.configured && (
+          {/* Backend / Supabase Connection Notice */}
+          {supabaseStatus.checked && !supabaseStatus.backendReachable && (
             <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
-              <div className="font-semibold">Aguardando variáveis do Supabase</div>
+              <div className="font-semibold">Servidor da API indisponível neste link</div>
               <p className="mt-1 leading-relaxed text-amber-800">
-                Adicione <span className="font-mono">SUPABASE_URL</span> e{" "}
-                <span className="font-mono">SUPABASE_ANON_KEY</span> em{" "}
-                <strong>Settings &gt; Secrets</strong> e recarregue o aplicativo.
+                O backend não respondeu em <span className="font-mono">/api/health</span> neste
+                endereço. Abra o <strong>preview de desenvolvimento</strong> (ou publique/atualize o
+                app se estiver usando o link compartilhado).
               </p>
               <button
                 type="button"
@@ -149,6 +149,27 @@ export function AuthScreen() {
           )}
 
           {supabaseStatus.checked &&
+            supabaseStatus.backendReachable &&
+            !supabaseStatus.configured && (
+              <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                <div className="font-semibold">Aguardando variáveis do Supabase</div>
+                <p className="mt-1 leading-relaxed text-amber-800">
+                  Adicione <span className="font-mono">SUPABASE_URL</span> e{" "}
+                  <span className="font-mono">SUPABASE_ANON_KEY</span> em{" "}
+                  <strong>Settings &gt; Secrets</strong> e recarregue o aplicativo.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void refreshHealth()}
+                  className="mt-2 font-medium text-amber-950 underline"
+                >
+                  Verificar conexão novamente
+                </button>
+              </div>
+            )}
+
+          {supabaseStatus.checked &&
+            supabaseStatus.backendReachable &&
             supabaseStatus.configured &&
             !supabaseStatus.schemaReady && (
               <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
@@ -411,11 +432,13 @@ export function AuthScreen() {
 
           <div className="mt-5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
             <span>
-              {supabaseStatus.configured
-                ? supabaseStatus.schemaReady
-                  ? "Conectado ao Supabase · Sem dados de exemplo pré-carregados"
-                  : "Supabase conectado · Execute supabase/schema.sql para ativar tabelas"
-                : "Configure SUPABASE_URL e SUPABASE_ANON_KEY em Settings > Secrets"}
+              {!supabaseStatus.backendReachable
+                ? "API offline neste endereço — use o preview de desenvolvimento ou publique o app"
+                : supabaseStatus.configured
+                  ? supabaseStatus.schemaReady
+                    ? "Conectado ao Supabase · Sem dados de exemplo pré-carregados"
+                    : "Supabase conectado · Execute supabase/schema.sql para ativar tabelas"
+                  : "Configure SUPABASE_URL e SUPABASE_ANON_KEY em Settings > Secrets"}
             </span>
             <button
               type="button"
