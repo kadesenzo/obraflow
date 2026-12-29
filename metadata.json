@@ -1,0 +1,6 @@
+{
+  "name": "BuildFlow AI",
+  "description": "Plataforma inteligente de gestão para construtoras, obras, diário digital, cronograma, financeiro, notas/OS, materiais, equipes e portal do cliente com IA integrada.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
