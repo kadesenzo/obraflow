@@ -18,10 +18,24 @@ export interface ParsedWhatsappResult {
   replyMessage: string;
 }
 
+let inMemoryAuthToken: string | null = null;
+
+export function setApiAuthToken(token: string | null) {
+  inMemoryAuthToken = token;
+}
+
+export function getApiAuthToken(): string | null {
+  return inMemoryAuthToken;
+}
+
 async function postJson<T>(url: string, body: unknown): Promise<T> {
+  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  if (inMemoryAuthToken) {
+    headers.Authorization = `Bearer ${inMemoryAuthToken}`;
+  }
   const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers,
     body: JSON.stringify(body),
   });
   const data = await res.json().catch(() => ({}));

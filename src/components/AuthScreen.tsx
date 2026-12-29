@@ -6,12 +6,11 @@ import type { CompanySettings } from "../types";
 import { SafeImage } from "./ui";
 
 export function AuthScreen() {
-  const { state, registerAccount, loginAccount, notify } = useStore();
-  const [mode, setMode] = useState<"cadastro" | "entrar">(
-    state.accounts.length > 0 ? "entrar" : "cadastro"
-  );
+  const { supabaseStatus, refreshHealth, registerAccount, loginAccount, notify } = useStore();
+  const [mode, setMode] = useState<"cadastro" | "entrar">("entrar");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [infoMsg, setInfoMsg] = useState<string | null>(null);
 
   const [loginEmail, setLoginEmail] = useState("");
   const [loginPassword, setLoginPassword] = useState("");
@@ -30,10 +29,20 @@ export function AuthScreen() {
   async function handleRegister(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setInfoMsg(null);
     setLoading(true);
     try {
       const res = await registerAccount(reg);
-      if (!res.ok) setError(res.error || "Não foi possível criar a conta.");
+      if (!res.ok) {
+        setError(res.error || "Não foi possível criar a conta.");
+      } else if (res.needsEmailConfirmation) {
+        setInfoMsg(
+          res.message ||
+            "Conta criada! Confirme seu e-mail e depois acesse pela aba Entrar."
+        );
+        setMode("entrar");
+        setLoginEmail(reg.email);
+      }
     } finally {
       setLoading(false);
     }
@@ -42,6 +51,7 @@ export function AuthScreen() {
   async function handleLogin(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    setInfoMsg(null);
     setLoading(true);
     try {
       const res = await loginAccount(loginEmail, loginPassword);
@@ -84,8 +94,8 @@ export function AuthScreen() {
 
           <div className="border-t border-white/15 pt-5 text-xs text-slate-300 space-y-2">
             <div>01. Comece limpo — cadastre apenas dados reais da sua empresa</div>
-            <div>02. Salvo localmente neste navegador com backup JSON</div>
-            <div>03. Pronto para conectar ao banco de dados definitivo depois</div>
+            <div>02. Dados salvos na nuvem com Supabase e isolamento por construtora</div>
+            <div>03. Autenticação segura com acesso protegido por senha</div>
           </div>
 
           <button
@@ -119,6 +129,45 @@ export function AuthScreen() {
             </button>
           </div>
 
+          {/* Supabase Connection Notice */}
+          {supabaseStatus.checked && !supabaseStatus.configured && (
+            <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+              <div className="font-semibold">Aguardando variáveis do Supabase</div>
+              <p className="mt-1 leading-relaxed text-amber-800">
+                Adicione <span className="font-mono">SUPABASE_URL</span> e{" "}
+                <span className="font-mono">SUPABASE_ANON_KEY</span> em{" "}
+                <strong>Settings &gt; Secrets</strong> e recarregue o aplicativo.
+              </p>
+              <button
+                type="button"
+                onClick={() => void refreshHealth()}
+                className="mt-2 font-medium text-amber-950 underline"
+              >
+                Verificar conexão novamente
+              </button>
+            </div>
+          )}
+
+          {supabaseStatus.checked &&
+            supabaseStatus.configured &&
+            !supabaseStatus.schemaReady && (
+              <div className="mb-4 rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-900">
+                <div className="font-semibold">Falta criar as tabelas no Supabase</div>
+                <p className="mt-1 leading-relaxed text-amber-800">
+                  Conexão detectada! Agora execute o conteúdo do arquivo{" "}
+                  <span className="font-mono">supabase/schema.sql</span> no{" "}
+                  <strong>SQL Editor</strong> do seu projeto Supabase.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => void refreshHealth()}
+                  className="mt-2 font-medium text-amber-950 underline"
+                >
+                  Já executei — verificar novamente
+                </button>
+              </div>
+            )}
+
           {/* Segmented Switcher */}
           <div className="mb-6 flex rounded-lg border border-slate-200 bg-white p-1">
             <button
@@ -126,6 +175,7 @@ export function AuthScreen() {
               onClick={() => {
                 setMode("cadastro");
                 setError(null);
+                setInfoMsg(null);
               }}
               className={`flex-1 rounded-md py-2 text-sm font-medium transition-colors ${
                 mode === "cadastro"
@@ -140,6 +190,7 @@ export function AuthScreen() {
               onClick={() => {
                 setMode("entrar");
                 setError(null);
+                setInfoMsg(null);
               }}
               className={`flex-1 rounded-md py-2 text-sm font-medium transition-colors ${
                 mode === "entrar"
@@ -291,9 +342,15 @@ export function AuthScreen() {
                     Acessar sua conta
                   </h2>
                   <p className="mt-1 text-xs text-slate-500">
-                    Entre com o e-mail e senha cadastrados neste dispositivo.
+                    Entre com o e-mail e senha da sua conta na BuildFlow AI.
                   </p>
                 </div>
+
+                {infoMsg && (
+                  <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-800">
+                    {infoMsg}
+                  </div>
+                )}
 
                 {error && (
                   <div className="rounded-md border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-700">
@@ -334,24 +391,32 @@ export function AuthScreen() {
                   Entrar na plataforma
                 </button>
 
-                {state.accounts.length === 0 && (
-                  <p className="text-center text-xs text-slate-500">
-                    Ainda não há nenhuma conta criada aqui.{" "}
-                    <button
-                      type="button"
-                      onClick={() => setMode("cadastro")}
-                      className="font-medium text-[#1E40AF] hover:underline"
-                    >
-                      Clique em Criar conta
-                    </button>
-                  </p>
-                )}
+                <p className="text-center text-xs text-slate-500">
+                  Primeira vez aqui?{" "}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMode("cadastro");
+                      setError(null);
+                      setInfoMsg(null);
+                    }}
+                    className="font-medium text-[#1E40AF] hover:underline"
+                  >
+                    Crie a conta da sua construtora
+                  </button>
+                </p>
               </form>
             )}
           </div>
 
           <div className="mt-5 flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500">
-            <span>Armazenamento local ativo · Sem dados de exemplo pré-carregados</span>
+            <span>
+              {supabaseStatus.configured
+                ? supabaseStatus.schemaReady
+                  ? "Conectado ao Supabase · Sem dados de exemplo pré-carregados"
+                  : "Supabase conectado · Execute supabase/schema.sql para ativar tabelas"
+                : "Configure SUPABASE_URL e SUPABASE_ANON_KEY em Settings > Secrets"}
+            </span>
             <button
               type="button"
               onClick={handleDownloadManual}

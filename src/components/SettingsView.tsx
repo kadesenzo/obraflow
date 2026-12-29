@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { Download, Upload, RotateCcw } from "lucide-react";
 import { useStore } from "../context/StoreContext";
 import { PageHeader } from "./ui";
@@ -62,6 +62,10 @@ export function SettingsView() {
   const { state, updateCompany, resetAllData, importStateJson, notify } = useStore();
   const [form, setForm] = useState(state.company);
 
+  useEffect(() => {
+    setForm(state.company);
+  }, [state.company]);
+
   function exportBackup() {
     const blob = new Blob([JSON.stringify(state, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
@@ -87,7 +91,7 @@ export function SettingsView() {
     <div className="animate-view-enter space-y-6">
       <PageHeader
         title="Configurações, Planos e Plataforma-Base"
-        description="Dados da construtora, backup local em JSON (pronto para migração futura ao banco de dados), planos comerciais e arquitetura multi-vertical."
+        description="Dados da construtora salvos no Supabase, backup e restauração em JSON, planos comerciais e arquitetura multi-vertical."
       />
 
       {/* Company Settings */}

@@ -373,7 +373,7 @@ export interface UserAccount {
   id: string;
   name: string;
   email: string;
-  passwordHash: string;
+  passwordHash?: string;
   companyName: string;
   role: UserRole;
   createdAt: string;

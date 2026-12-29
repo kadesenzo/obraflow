@@ -1,4 +1,11 @@
-import React, { createContext, useContext, useEffect, useState, useCallback } from "react";
+import React, {
+  createContext,
+  useContext,
+  useEffect,
+  useState,
+  useCallback,
+  useRef,
+} from "react";
 import { INITIAL_STATE, STANDARD_STAGES } from "../data/seed";
 import type {
   AiChatMessage,
@@ -26,8 +33,7 @@ import type {
   WorkOrder,
 } from "../types";
 import { generateId, todayISO } from "../lib/format";
-
-const STORAGE_KEY = "buildflow_ai_state_v2";
+import { getApiAuthToken, setApiAuthToken } from "../lib/ai";
 
 export interface ToastMessage {
   id: string;
@@ -35,15 +41,12 @@ export interface ToastMessage {
   tone: "info" | "success" | "warning" | "error";
 }
 
-async function hashPassword(password: string): Promise<string> {
-  if (typeof crypto !== "undefined" && crypto.subtle) {
-    const encoded = new TextEncoder().encode(`buildflow:${password}`);
-    const digest = await crypto.subtle.digest("SHA-256", encoded);
-    return Array.from(new Uint8Array(digest))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
-  }
-  return btoa(unescape(encodeURIComponent(`bf:${password}`)));
+export interface SupabaseStatus {
+  checked: boolean;
+  configured: boolean;
+  schemaReady: boolean;
+  aiConfigured: boolean;
+  loadingWorkspace: boolean;
 }
 
 interface RegisterInput {
@@ -60,6 +63,9 @@ interface RegisterInput {
 interface StoreContextValue {
   state: AppState;
   currentUser: UserAccount | null;
+  supabaseStatus: SupabaseStatus;
+  refreshHealth: () => Promise<void>;
+  refreshWorkspace: () => Promise<void>;
   activeModule: ModuleId;
   setActiveModule: (m: ModuleId) => void;
   selectedProjectId: string | null;
@@ -70,7 +76,9 @@ interface StoreContextValue {
   dismissToast: (id: string) => void;
 
   // Auth
-  registerAccount: (input: RegisterInput) => Promise<{ ok: boolean; error?: string }>;
+  registerAccount: (
+    input: RegisterInput
+  ) => Promise<{ ok: boolean; error?: string; message?: string; needsEmailConfirmation?: boolean }>;
   loginAccount: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
   logout: () => void;
 
@@ -149,37 +157,48 @@ interface StoreContextValue {
 
 const StoreContext = createContext<StoreContextValue | null>(null);
 
-function loadState(): AppState {
-  try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) return INITIAL_STATE;
-    const parsed = JSON.parse(raw) as Partial<AppState>;
-    return {
-      ...INITIAL_STATE,
-      ...parsed,
-      accounts: Array.isArray(parsed.accounts) ? parsed.accounts : [],
-      currentUserEmail: parsed.currentUserEmail || null,
-      company: { ...INITIAL_STATE.company, ...(parsed.company || {}) },
-    };
-  } catch {
-    return INITIAL_STATE;
+async function apiRequest<T = unknown>(
+  url: string,
+  options: { method?: string; body?: unknown; token?: string | null } = {}
+): Promise<T> {
+  const headers: Record<string, string> = {};
+  if (options.body !== undefined) {
+    headers["Content-Type"] = "application/json";
   }
+  const token = options.token !== undefined ? options.token : getApiAuthToken();
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const res = await fetch(url, {
+    method: options.method || "GET",
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    const err = new Error(data?.error || "Erro ao sincronizar com o banco de dados.");
+    (err as Error & { code?: string; status?: number }).code = data?.code;
+    (err as Error & { code?: string; status?: number }).status = res.status;
+    throw err;
+  }
+  return data as T;
 }
 
 function recalcProjectProgress(
   projects: Project[],
   stages: ScheduleStage[],
   projectId: string
-): Project[] {
+): { projects: Project[]; changedProject?: Project } {
   const projectStages = stages.filter((s) => s.projectId === projectId);
-  if (projectStages.length === 0) return projects;
+  if (projectStages.length === 0) return { projects };
   const avg = Math.round(
     projectStages.reduce((acc, s) => acc + s.progress, 0) / projectStages.length
   );
-  return projects.map((p) => {
+  let changedProject: Project | undefined;
+  const nextProjects = projects.map((p) => {
     if (p.id !== projectId) return p;
     const hasLate = projectStages.some((s) => s.status === "atrasada");
-    const status =
+    const status: Project["status"] =
       avg === 100
         ? "concluida"
         : hasLate
@@ -187,26 +206,31 @@ function recalcProjectProgress(
           : p.status === "concluida"
             ? "andamento"
             : p.status;
-    return { ...p, progress: avg, status };
+    const updated: Project = { ...p, progress: avg, status };
+    if (updated.progress !== p.progress || updated.status !== p.status) {
+      changedProject = updated;
+    }
+    return updated;
   });
+  return { projects: nextProjects, changedProject };
 }
 
 export function StoreProvider({ children }: { children: React.ReactNode }) {
-  const [state, setState] = useState<AppState>(() => loadState());
+  const [state, setState] = useState<AppState>(INITIAL_STATE);
+  const stateRef = useRef<AppState>(INITIAL_STATE);
+  stateRef.current = state;
+
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
   const [activeModule, setActiveModule] = useState<ModuleId>("dashboard");
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // Ignore quota overflow for large attachments
-    }
-  }, [state]);
-
-  const currentUser =
-    state.accounts.find((a) => a.email === state.currentUserEmail) || null;
+  const [supabaseStatus, setSupabaseStatus] = useState<SupabaseStatus>({
+    checked: false,
+    configured: false,
+    schemaReady: false,
+    aiConfigured: false,
+    loadingWorkspace: false,
+  });
 
   const dismissToast = useCallback((id: string) => {
     setToasts((prev) => prev.filter((t) => t.id !== id));
@@ -216,9 +240,131 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     (text: string, tone: ToastMessage["tone"] = "success") => {
       const id = generateId("toast");
       setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
-      window.setTimeout(() => dismissToast(id), 3600);
+      window.setTimeout(() => dismissToast(id), 4000);
     },
     [dismissToast]
+  );
+
+  const reportSyncError = useCallback(
+    (err: unknown) => {
+      const msg =
+        err instanceof Error ? err.message : "Erro ao salvar alterações no Supabase.";
+      notify(msg, "error");
+    },
+    [notify]
+  );
+
+  const refreshHealth = useCallback(async () => {
+    try {
+      const info = await apiRequest<{
+        aiConfigured: boolean;
+        supabaseConfigured: boolean;
+        schemaReady: boolean;
+      }>("/api/health", { token: null });
+      setSupabaseStatus((prev) => ({
+        ...prev,
+        checked: true,
+        configured: Boolean(info.supabaseConfigured),
+        schemaReady: Boolean(info.schemaReady),
+        aiConfigured: Boolean(info.aiConfigured),
+      }));
+    } catch {
+      setSupabaseStatus((prev) => ({ ...prev, checked: true }));
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshHealth();
+  }, [refreshHealth]);
+
+  const loadWorkspace = useCallback(
+    async (token: string, userOverride?: UserAccount) => {
+      setSupabaseStatus((prev) => ({ ...prev, loadingWorkspace: true }));
+      try {
+        const res = await apiRequest<{
+          company: CompanySettings;
+          role: UserRole;
+          entities: Partial<AppState>;
+        }>("/api/workspace", { token });
+
+        const nextState: AppState = {
+          ...INITIAL_STATE,
+          accounts: userOverride ? [userOverride] : stateRef.current.accounts,
+          currentUserEmail: userOverride?.email || stateRef.current.currentUserEmail,
+          company: { ...INITIAL_STATE.company, ...res.company },
+          activeRole: res.role || "admin",
+          projects: (res.entities.projects as Project[]) || [],
+          diaryEntries: (res.entities.diaryEntries as DiaryEntry[]) || [],
+          scheduleStages: (res.entities.scheduleStages as ScheduleStage[]) || [],
+          transactions: (res.entities.transactions as FinancialTransaction[]) || [],
+          workOrders: (res.entities.workOrders as WorkOrder[]) || [],
+          materials: (res.entities.materials as MaterialItem[]) || [],
+          materialMovements: (res.entities.materialMovements as MaterialMovement[]) || [],
+          employees: (res.entities.employees as Employee[]) || [],
+          timeLogs: (res.entities.timeLogs as TimeLog[]) || [],
+          suppliers: (res.entities.suppliers as Supplier[]) || [],
+          quotes: (res.entities.quotes as PurchaseQuote[]) || [],
+          purchaseOrders: (res.entities.purchaseOrders as PurchaseOrder[]) || [],
+          documents: (res.entities.documents as ProjectDocument[]) || [],
+          occurrences: (res.entities.occurrences as Occurrence[]) || [],
+          announcements: (res.entities.announcements as ClientAnnouncement[]) || [],
+          savedReports: (res.entities.savedReports as SavedReport[]) || [],
+          whatsappMessages: (res.entities.whatsappMessages as WhatsappMessage[]) || [],
+          aiHistory: (res.entities.aiHistory as AiChatMessage[]) || [],
+        };
+        setState(nextState);
+        setSupabaseStatus((prev) => ({
+          ...prev,
+          configured: true,
+          schemaReady: true,
+          loadingWorkspace: false,
+        }));
+        return true;
+      } catch (err) {
+        setSupabaseStatus((prev) => ({ ...prev, loadingWorkspace: false }));
+        reportSyncError(err);
+        return false;
+      }
+    },
+    [reportSyncError]
+  );
+
+  const refreshWorkspace = useCallback(async () => {
+    const token = getApiAuthToken();
+    if (!token) return;
+    await loadWorkspace(token);
+  }, [loadWorkspace]);
+
+  // Persistence helpers
+  const persistInsert = useCallback(
+    (entity: string, itemOrItems: unknown) => {
+      const body = Array.isArray(itemOrItems)
+        ? { items: itemOrItems }
+        : { item: itemOrItems };
+      void apiRequest(`/api/entities/${entity}`, { method: "POST", body }).catch(
+        reportSyncError
+      );
+    },
+    [reportSyncError]
+  );
+
+  const persistUpdate = useCallback(
+    (entity: string, id: string, patch: unknown) => {
+      void apiRequest(`/api/entities/${entity}/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        body: { patch },
+      }).catch(reportSyncError);
+    },
+    [reportSyncError]
+  );
+
+  const persistDelete = useCallback(
+    (entity: string, id: string) => {
+      void apiRequest(`/api/entities/${entity}/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      }).catch(reportSyncError);
+    },
+    [reportSyncError]
   );
 
   const openProjectWorkspace = useCallback((id: string) => {
@@ -226,77 +372,82 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     setActiveModule("obras");
   }, []);
 
-  // Auth Actions
+  // Auth Actions (Supabase Auth — token kept strictly in JS memory)
   const registerAccount = useCallback(
-    async (input: RegisterInput): Promise<{ ok: boolean; error?: string }> => {
-      const email = input.email.trim().toLowerCase();
-      if (!input.name.trim() || !email || !input.password || !input.companyName.trim()) {
-        return { ok: false, error: "Preencha nome, e-mail, senha e nome da construtora." };
+    async (
+      input: RegisterInput
+    ): Promise<{ ok: boolean; error?: string; message?: string; needsEmailConfirmation?: boolean }> => {
+      try {
+        const data = await apiRequest<{
+          ok: boolean;
+          needsEmailConfirmation: boolean;
+          message?: string;
+          accessToken?: string;
+          user?: UserAccount;
+        }>("/api/auth/register", { method: "POST", body: input, token: null });
+
+        if (data.needsEmailConfirmation) {
+          notify(data.message || "Verifique seu e-mail para confirmar o cadastro.", "info");
+          return {
+            ok: true,
+            needsEmailConfirmation: true,
+            message: data.message,
+          };
+        }
+
+        if (!data.accessToken || !data.user) {
+          return { ok: false, error: "Não foi possível iniciar a sessão após o cadastro." };
+        }
+
+        setApiAuthToken(data.accessToken);
+        setCurrentUser(data.user);
+        setActiveModule("dashboard");
+        await loadWorkspace(data.accessToken, data.user);
+        notify(`Conta criada no Supabase! Bem-vindo à BuildFlow AI, ${data.user.name}.`);
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Erro ao criar conta.";
+        return { ok: false, error: msg };
       }
-      if (input.password.length < 6) {
-        return { ok: false, error: "A senha precisa ter pelo menos 6 caracteres." };
-      }
-      if (state.accounts.some((a) => a.email === email)) {
-        return { ok: false, error: "Este e-mail já está cadastrado. Use a aba Entrar." };
-      }
-      const passwordHash = await hashPassword(input.password);
-      const account: UserAccount = {
-        id: generateId("usr"),
-        name: input.name.trim(),
-        email,
-        passwordHash,
-        companyName: input.companyName.trim(),
-        role: "admin",
-        createdAt: new Date().toISOString(),
-      };
-      setState((prev) => ({
-        ...prev,
-        accounts: [...prev.accounts, account],
-        currentUserEmail: account.email,
-        activeRole: "admin",
-        company: {
-          ...prev.company,
-          name: input.companyName.trim(),
-          cnpj: (input.cnpj || "").trim(),
-          city: (input.city || "").trim(),
-          ownerName: input.name.trim(),
-          ownerEmail: email,
-          whatsappNumber: (input.whatsappNumber || "").trim(),
-          plan: input.plan,
-        },
-      }));
-      setActiveModule("dashboard");
-      notify(`Conta criada! Bem-vindo à BuildFlow AI, ${account.name}.`);
-      return { ok: true };
     },
-    [notify, state.accounts]
+    [loadWorkspace, notify]
   );
 
   const loginAccount = useCallback(
-    async (emailInput: string, password: string): Promise<{ ok: boolean; error?: string }> => {
-      const email = emailInput.trim().toLowerCase();
-      const account = state.accounts.find((a) => a.email === email);
-      if (!account) {
-        return { ok: false, error: "Conta não encontrada. Faça seu cadastro na aba Criar conta." };
+    async (email: string, password: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const data = await apiRequest<{
+          ok: boolean;
+          accessToken: string;
+          user: UserAccount;
+        }>("/api/auth/login", {
+          method: "POST",
+          body: { email, password },
+          token: null,
+        });
+
+        setApiAuthToken(data.accessToken);
+        setCurrentUser(data.user);
+        setActiveModule("dashboard");
+        await loadWorkspace(data.accessToken, data.user);
+        notify(`Bem-vindo de volta, ${data.user.name}.`);
+        return { ok: true };
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : "Credenciais inválidas.";
+        return { ok: false, error: msg };
       }
-      const hash = await hashPassword(password);
-      if (account.passwordHash !== hash) {
-        return { ok: false, error: "Senha incorreta." };
-      }
-      setState((prev) => ({
-        ...prev,
-        currentUserEmail: account.email,
-        activeRole: account.role,
-      }));
-      setActiveModule("dashboard");
-      notify(`Bem-vindo de volta, ${account.name}.`);
-      return { ok: true };
     },
-    [notify, state.accounts]
+    [loadWorkspace, notify]
   );
 
   const logout = useCallback(() => {
-    setState((prev) => ({ ...prev, currentUserEmail: null }));
+    const token = getApiAuthToken();
+    if (token) {
+      void apiRequest("/api/auth/logout", { method: "POST", token }).catch(() => undefined);
+    }
+    setApiAuthToken(null);
+    setCurrentUser(null);
+    setState(INITIAL_STATE);
     setSelectedProjectId(null);
     setActiveModule("dashboard");
     notify("Sessão encerrada com segurança.", "info");
@@ -310,7 +461,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       } else if (activeModule === "portal" && role === "mestre") {
         setActiveModule("dashboard");
       }
-      notify(`Perfil alternado para ${role.toUpperCase()}.`, "info");
+      notify(`Visualização alternada para ${role.toUpperCase()}.`, "info");
     },
     [activeModule, notify]
   );
@@ -318,9 +469,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const updateCompany = useCallback(
     (patch: Partial<CompanySettings>) => {
       setState((prev) => ({ ...prev, company: { ...prev.company, ...patch } }));
-      notify("Configurações da construtora salvas.");
+      void apiRequest("/api/company", { method: "PATCH", body: patch })
+        .then(() => notify("Configurações da construtora salvas no Supabase."))
+        .catch(reportSyncError);
     },
-    [notify]
+    [notify, reportSyncError]
   );
 
   const resetAllData = useCallback(() => {
@@ -333,28 +486,29 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     }));
     setSelectedProjectId(null);
     setActiveModule("dashboard");
-    notify("Todos os registros operacionais foram zerados.", "info");
-  }, [notify]);
+    void apiRequest("/api/workspace/reset", { method: "POST" })
+      .then(() => notify("Todos os registros operacionais foram zerados no banco.", "info"))
+      .catch(reportSyncError);
+  }, [notify, reportSyncError]);
 
   const importStateJson = useCallback(
     (raw: string) => {
       try {
         const parsed = JSON.parse(raw) as Partial<AppState>;
         if (!Array.isArray(parsed.projects)) throw new Error("Formato inválido");
-        setState((prev) => ({
-          ...INITIAL_STATE,
-          ...parsed,
-          accounts: parsed.accounts?.length ? parsed.accounts : prev.accounts,
-          currentUserEmail: prev.currentUserEmail,
-        }));
-        notify("Backup importado com sucesso.");
+        void apiRequest("/api/workspace/import", { method: "POST", body: parsed })
+          .then(async () => {
+            await refreshWorkspace();
+            notify("Backup importado para o Supabase com sucesso.");
+          })
+          .catch(reportSyncError);
         return true;
       } catch {
         notify("Arquivo de backup inválido.", "error");
         return false;
       }
     },
-    [notify]
+    [notify, refreshWorkspace, reportSyncError]
   );
 
   // Projects
@@ -377,10 +531,12 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         projects: [project, ...prev.projects],
         scheduleStages: [...prev.scheduleStages, ...initialStages],
       }));
+      persistInsert("projects", project);
+      persistInsert("scheduleStages", initialStages);
       notify(`Obra "${project.name}" cadastrada com as 9 etapas padrão.`);
       return project;
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   const updateProject = useCallback(
@@ -389,9 +545,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         projects: prev.projects.map((p) => (p.id === id ? { ...p, ...patch } : p)),
       }));
+      persistUpdate("projects", id, patch);
       notify("Obra atualizada.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   const deleteProject = useCallback(
@@ -400,10 +557,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         projects: prev.projects.filter((p) => p.id !== id),
       }));
+      persistDelete("projects", id);
       if (selectedProjectId === id) setSelectedProjectId(null);
       notify("Obra removida.", "info");
     },
-    [notify, selectedProjectId]
+    [notify, persistDelete, selectedProjectId]
   );
 
   // Diary
@@ -418,10 +576,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         diaryEntries: [entry, ...prev.diaryEntries],
       }));
+      persistInsert("diaryEntries", entry);
       notify("Registro adicionado ao diário de obra.");
       return entry;
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   const updateDiaryEntry = useCallback(
@@ -430,9 +589,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         diaryEntries: prev.diaryEntries.map((d) => (d.id === id ? { ...d, ...patch } : d)),
       }));
+      persistUpdate("diaryEntries", id, patch);
       notify("Diário atualizado.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   const deleteDiaryEntry = useCallback(
@@ -441,84 +601,109 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         diaryEntries: prev.diaryEntries.filter((d) => d.id !== id),
       }));
+      persistDelete("diaryEntries", id);
       notify("Registro excluído.", "info");
     },
-    [notify]
+    [notify, persistDelete]
   );
 
   // Schedule
   const addStage = useCallback(
     (data: Omit<ScheduleStage, "id">) => {
       const stage: ScheduleStage = { ...data, id: generateId("etapa") };
-      setState((prev) => {
-        const nextStages = [...prev.scheduleStages, stage];
-        return {
-          ...prev,
-          scheduleStages: nextStages,
-          projects: recalcProjectProgress(prev.projects, nextStages, stage.projectId),
-        };
-      });
+      const nextStages = [...stateRef.current.scheduleStages, stage];
+      const { projects, changedProject } = recalcProjectProgress(
+        stateRef.current.projects,
+        nextStages,
+        stage.projectId
+      );
+      setState((prev) => ({
+        ...prev,
+        scheduleStages: [...prev.scheduleStages, stage],
+        projects,
+      }));
+      persistInsert("scheduleStages", stage);
+      if (changedProject) {
+        persistUpdate("projects", changedProject.id, {
+          progress: changedProject.progress,
+          status: changedProject.status,
+        });
+      }
       notify("Etapa adicionada ao cronograma.");
     },
-    [notify]
+    [notify, persistInsert, persistUpdate]
   );
 
-  const updateStage = useCallback((id: string, patch: Partial<ScheduleStage>) => {
-    setState((prev) => {
-      const target = prev.scheduleStages.find((s) => s.id === id);
-      const nextStages = prev.scheduleStages.map((s) => {
-        if (s.id !== id) return s;
-        const merged = { ...s, ...patch };
-        if (patch.progress !== undefined && patch.status === undefined) {
-          merged.status =
-            merged.progress === 100
-              ? "concluida"
-              : merged.progress === 0
-                ? "nao_iniciada"
-                : merged.status === "concluida" || merged.status === "nao_iniciada"
-                  ? "em_andamento"
-                  : merged.status;
-        }
-        return merged;
-      });
-      return {
+  const updateStage = useCallback(
+    (id: string, patch: Partial<ScheduleStage>) => {
+      const target = stateRef.current.scheduleStages.find((s) => s.id === id);
+      if (!target) return;
+      const merged: ScheduleStage = { ...target, ...patch };
+      if (patch.progress !== undefined && patch.status === undefined) {
+        merged.status =
+          merged.progress === 100
+            ? "concluida"
+            : merged.progress === 0
+              ? "nao_iniciada"
+              : merged.status === "concluida" || merged.status === "nao_iniciada"
+                ? "em_andamento"
+                : merged.status;
+      }
+      const nextStages = stateRef.current.scheduleStages.map((s) => (s.id === id ? merged : s));
+      const { projects, changedProject } = recalcProjectProgress(
+        stateRef.current.projects,
+        nextStages,
+        target.projectId
+      );
+      setState((prev) => ({
         ...prev,
         scheduleStages: nextStages,
-        projects: target
-          ? recalcProjectProgress(prev.projects, nextStages, target.projectId)
-          : prev.projects,
-      };
-    });
-  }, []);
+        projects,
+      }));
+      persistUpdate("scheduleStages", id, { ...patch, status: merged.status });
+      if (changedProject) {
+        persistUpdate("projects", changedProject.id, {
+          progress: changedProject.progress,
+          status: changedProject.status,
+        });
+      }
+    },
+    [persistUpdate]
+  );
 
   const deleteStage = useCallback(
     (id: string) => {
-      setState((prev) => {
-        const target = prev.scheduleStages.find((s) => s.id === id);
-        const nextStages = prev.scheduleStages.filter((s) => s.id !== id);
-        return {
-          ...prev,
-          scheduleStages: nextStages,
-          projects: target
-            ? recalcProjectProgress(prev.projects, nextStages, target.projectId)
-            : prev.projects,
-        };
-      });
+      const target = stateRef.current.scheduleStages.find((s) => s.id === id);
+      const nextStages = stateRef.current.scheduleStages.filter((s) => s.id !== id);
+      const { projects, changedProject } = target
+        ? recalcProjectProgress(stateRef.current.projects, nextStages, target.projectId)
+        : { projects: stateRef.current.projects, changedProject: undefined };
+      setState((prev) => ({
+        ...prev,
+        scheduleStages: nextStages,
+        projects,
+      }));
+      persistDelete("scheduleStages", id);
+      if (changedProject) {
+        persistUpdate("projects", changedProject.id, {
+          progress: changedProject.progress,
+          status: changedProject.status,
+        });
+      }
       notify("Etapa removida.", "info");
     },
-    [notify]
+    [notify, persistDelete, persistUpdate]
   );
 
   // Financial
   const addTransaction = useCallback(
     (data: Omit<FinancialTransaction, "id">) => {
-      setState((prev) => ({
-        ...prev,
-        transactions: [{ ...data, id: generateId("fin") }, ...prev.transactions],
-      }));
+      const tx: FinancialTransaction = { ...data, id: generateId("fin") };
+      setState((prev) => ({ ...prev, transactions: [tx, ...prev.transactions] }));
+      persistInsert("transactions", tx);
       notify("Lançamento financeiro registrado.");
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   const updateTransaction = useCallback(
@@ -527,9 +712,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         transactions: prev.transactions.map((t) => (t.id === id ? { ...t, ...patch } : t)),
       }));
+      persistUpdate("transactions", id, patch);
       notify("Lançamento atualizado.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   const deleteTransaction = useCallback(
@@ -538,9 +724,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         transactions: prev.transactions.filter((t) => t.id !== id),
       }));
+      persistDelete("transactions", id);
       notify("Lançamento excluído.", "info");
     },
-    [notify]
+    [notify, persistDelete]
   );
 
   // Work Orders & Notes
@@ -554,7 +741,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             : data.type === "nota_obra"
               ? "NT"
               : "OS";
-      const seq = String(state.workOrders.length + 1).padStart(4, "0");
+      const seq = String(stateRef.current.workOrders.length + 1).padStart(4, "0");
       const year = new Date().getFullYear();
       const wo: WorkOrder = {
         ...data,
@@ -563,10 +750,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         createdAt: todayISO(),
       };
       setState((prev) => ({ ...prev, workOrders: [wo, ...prev.workOrders] }));
+      persistInsert("workOrders", wo);
       notify(`${wo.number} criada com sucesso.`);
       return wo;
     },
-    [notify, state.workOrders.length]
+    [notify, persistInsert]
   );
 
   const updateWorkOrder = useCallback(
@@ -575,9 +763,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         workOrders: prev.workOrders.map((w) => (w.id === id ? { ...w, ...patch } : w)),
       }));
+      persistUpdate("workOrders", id, patch);
       notify("Registro atualizado.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   const deleteWorkOrder = useCallback(
@@ -586,37 +775,34 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         workOrders: prev.workOrders.filter((w) => w.id !== id),
       }));
+      persistDelete("workOrders", id);
       notify("Ordem/nota excluída.", "info");
     },
-    [notify]
+    [notify, persistDelete]
   );
 
   // Materials
   const addMaterial = useCallback(
     (data: Omit<MaterialItem, "id" | "lastUpdated">) => {
-      setState((prev) => ({
-        ...prev,
-        materials: [
-          { ...data, id: generateId("mat"), lastUpdated: todayISO() },
-          ...prev.materials,
-        ],
-      }));
+      const mat: MaterialItem = { ...data, id: generateId("mat"), lastUpdated: todayISO() };
+      setState((prev) => ({ ...prev, materials: [mat, ...prev.materials] }));
+      persistInsert("materials", mat);
       notify("Material cadastrado no estoque.");
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   const updateMaterial = useCallback(
     (id: string, patch: Partial<MaterialItem>) => {
+      const fullPatch = { ...patch, lastUpdated: todayISO() };
       setState((prev) => ({
         ...prev,
-        materials: prev.materials.map((m) =>
-          m.id === id ? { ...m, ...patch, lastUpdated: todayISO() } : m
-        ),
+        materials: prev.materials.map((m) => (m.id === id ? { ...m, ...fullPatch } : m)),
       }));
+      persistUpdate("materials", id, fullPatch);
       notify("Material atualizado.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   const deleteMaterial = useCallback(
@@ -625,46 +811,52 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         materials: prev.materials.filter((m) => m.id !== id),
       }));
+      persistDelete("materials", id);
       notify("Material removido.", "info");
     },
-    [notify]
+    [notify, persistDelete]
   );
 
   const addMaterialMovement = useCallback(
     (data: Omit<MaterialMovement, "id">) => {
-      setState((prev) => {
-        const materials = prev.materials.map((m) => {
-          if (m.id !== data.materialId) return m;
-          const delta =
-            data.type === "entrada" ? data.qty : data.type === "saida" ? -data.qty : data.qty;
-          return {
-            ...m,
-            availableQty: data.type === "ajuste" ? data.qty : Math.max(0, m.availableQty + delta),
-            unitPrice: data.unitCost && data.unitCost > 0 ? data.unitCost : m.unitPrice,
-            lastUpdated: data.date,
-          };
-        });
-        return {
-          ...prev,
-          materials,
-          materialMovements: [{ ...data, id: generateId("mov") }, ...prev.materialMovements],
+      const mov: MaterialMovement = { ...data, id: generateId("mov") };
+      const target = stateRef.current.materials.find((m) => m.id === data.materialId);
+      let updatedMatPatch: Partial<MaterialItem> | undefined;
+      if (target) {
+        const delta =
+          data.type === "entrada" ? data.qty : data.type === "saida" ? -data.qty : data.qty;
+        updatedMatPatch = {
+          availableQty:
+            data.type === "ajuste" ? data.qty : Math.max(0, target.availableQty + delta),
+          unitPrice: data.unitCost && data.unitCost > 0 ? data.unitCost : target.unitPrice,
+          lastUpdated: data.date,
         };
-      });
+      }
+      setState((prev) => ({
+        ...prev,
+        materials: prev.materials.map((m) =>
+          m.id === data.materialId && updatedMatPatch ? { ...m, ...updatedMatPatch } : m
+        ),
+        materialMovements: [mov, ...prev.materialMovements],
+      }));
+      persistInsert("materialMovements", mov);
+      if (target && updatedMatPatch) {
+        persistUpdate("materials", target.id, updatedMatPatch);
+      }
       notify("Movimentação de estoque registrada.");
     },
-    [notify]
+    [notify, persistInsert, persistUpdate]
   );
 
   // Employees & Time logs
   const addEmployee = useCallback(
     (data: Omit<Employee, "id">) => {
-      setState((prev) => ({
-        ...prev,
-        employees: [{ ...data, id: generateId("emp") }, ...prev.employees],
-      }));
+      const emp: Employee = { ...data, id: generateId("emp") };
+      setState((prev) => ({ ...prev, employees: [emp, ...prev.employees] }));
+      persistInsert("employees", emp);
       notify("Funcionário cadastrado.");
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   const updateEmployee = useCallback(
@@ -673,9 +865,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         employees: prev.employees.map((e) => (e.id === id ? { ...e, ...patch } : e)),
       }));
+      persistUpdate("employees", id, patch);
       notify("Dados do funcionário atualizados.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   const deleteEmployee = useCallback(
@@ -684,32 +877,31 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         employees: prev.employees.filter((e) => e.id !== id),
       }));
+      persistDelete("employees", id);
       notify("Funcionário removido.", "info");
     },
-    [notify]
+    [notify, persistDelete]
   );
 
   const addTimeLog = useCallback(
     (data: Omit<TimeLog, "id">) => {
-      setState((prev) => ({
-        ...prev,
-        timeLogs: [{ ...data, id: generateId("tl") }, ...prev.timeLogs],
-      }));
+      const log: TimeLog = { ...data, id: generateId("tl") };
+      setState((prev) => ({ ...prev, timeLogs: [log, ...prev.timeLogs] }));
+      persistInsert("timeLogs", log);
       notify("Horas apontadas com sucesso.");
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   // Suppliers, Quotes, POs
   const addSupplier = useCallback(
     (data: Omit<Supplier, "id">) => {
-      setState((prev) => ({
-        ...prev,
-        suppliers: [{ ...data, id: generateId("sup") }, ...prev.suppliers],
-      }));
+      const sup: Supplier = { ...data, id: generateId("sup") };
+      setState((prev) => ({ ...prev, suppliers: [sup, ...prev.suppliers] }));
+      persistInsert("suppliers", sup);
       notify("Fornecedor cadastrado.");
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   const updateSupplier = useCallback(
@@ -718,9 +910,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         suppliers: prev.suppliers.map((s) => (s.id === id ? { ...s, ...patch } : s)),
       }));
+      persistUpdate("suppliers", id, patch);
       notify("Fornecedor atualizado.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   const deleteSupplier = useCallback(
@@ -729,25 +922,22 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         suppliers: prev.suppliers.filter((s) => s.id !== id),
       }));
+      persistDelete("suppliers", id);
       notify("Fornecedor removido.", "info");
     },
-    [notify]
+    [notify, persistDelete]
   );
 
   const addQuote = useCallback(
     (data: Omit<PurchaseQuote, "id" | "code" | "createdAt">) => {
       const year = new Date().getFullYear();
-      const code = `COT-${year}-${String(state.quotes.length + 1).padStart(3, "0")}`;
-      setState((prev) => ({
-        ...prev,
-        quotes: [
-          { ...data, id: generateId("cot"), code, createdAt: todayISO() },
-          ...prev.quotes,
-        ],
-      }));
+      const code = `COT-${year}-${String(stateRef.current.quotes.length + 1).padStart(3, "0")}`;
+      const quote: PurchaseQuote = { ...data, id: generateId("cot"), code, createdAt: todayISO() };
+      setState((prev) => ({ ...prev, quotes: [quote, ...prev.quotes] }));
+      persistInsert("quotes", quote);
       notify(`Cotação ${code} criada.`);
     },
-    [notify, state.quotes.length]
+    [notify, persistInsert]
   );
 
   const updateQuote = useCallback(
@@ -756,109 +946,116 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         quotes: prev.quotes.map((q) => (q.id === id ? { ...q, ...patch } : q)),
       }));
+      persistUpdate("quotes", id, patch);
       notify("Cotação atualizada.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   const addPurchaseOrder = useCallback(
     (data: Omit<PurchaseOrder, "id" | "code" | "createdAt">) => {
       const year = new Date().getFullYear();
-      const code = `PC-${year}-${String(state.purchaseOrders.length + 1).padStart(3, "0")}`;
-      setState((prev) => ({
-        ...prev,
-        purchaseOrders: [
-          { ...data, id: generateId("po"), code, createdAt: todayISO() },
-          ...prev.purchaseOrders,
-        ],
-      }));
+      const code = `PC-${year}-${String(stateRef.current.purchaseOrders.length + 1).padStart(3, "0")}`;
+      const po: PurchaseOrder = { ...data, id: generateId("po"), code, createdAt: todayISO() };
+      setState((prev) => ({ ...prev, purchaseOrders: [po, ...prev.purchaseOrders] }));
+      persistInsert("purchaseOrders", po);
       notify(`Pedido de compra ${code} emitido.`);
     },
-    [notify, state.purchaseOrders.length]
+    [notify, persistInsert]
   );
 
   const receivePurchaseOrder = useCallback(
     (id: string, syncStock: boolean, syncFinance: boolean) => {
-      setState((prev) => {
-        const po = prev.purchaseOrders.find((p) => p.id === id);
-        if (!po || po.status === "entregue") return prev;
+      const cur = stateRef.current;
+      const po = cur.purchaseOrders.find((p) => p.id === id);
+      if (!po || po.status === "entregue") return;
 
-        let nextMaterials = prev.materials;
-        let nextMovements = prev.materialMovements;
-        if (syncStock && po.materialId) {
-          nextMaterials = prev.materials.map((m) =>
-            m.id === po.materialId
-              ? { ...m, availableQty: m.availableQty + po.qty, lastUpdated: todayISO() }
-              : m
-          );
-          nextMovements = [
-            {
-              id: generateId("mov"),
-              materialId: po.materialId,
-              projectId: po.projectId,
-              type: "entrada",
-              qty: po.qty,
-              date: todayISO(),
-              responsible: prev.company.ownerName,
-              unitCost: po.qty > 0 ? po.totalAmount / po.qty : undefined,
-              notes: `Entrega ${po.code}`,
-            },
-            ...prev.materialMovements,
-          ];
+      let nextMaterials = cur.materials;
+      let nextMovements = cur.materialMovements;
+      let newMov: MaterialMovement | undefined;
+      let updatedMat: MaterialItem | undefined;
+
+      if (syncStock && po.materialId) {
+        const mat = cur.materials.find((m) => m.id === po.materialId);
+        if (mat) {
+          updatedMat = {
+            ...mat,
+            availableQty: mat.availableQty + po.qty,
+            lastUpdated: todayISO(),
+          };
+          nextMaterials = cur.materials.map((m) => (m.id === mat.id ? updatedMat! : m));
         }
-
-        let nextTransactions = prev.transactions;
-        if (syncFinance) {
-          const supName = prev.suppliers.find((s) => s.id === po.supplierId)?.name;
-          nextTransactions = [
-            {
-              id: generateId("fin"),
-              projectId: po.projectId,
-              type: "saida",
-              category: "materiais",
-              description: `Compra ${po.code} — ${po.description}`,
-              amount: po.totalAmount,
-              dueDate: todayISO(),
-              status: "pendente",
-              supplierOrClient: supName,
-              documentRef: po.code,
-            },
-            ...prev.transactions,
-          ];
-        }
-
-        return {
-          ...prev,
-          materials: nextMaterials,
-          materialMovements: nextMovements,
-          transactions: nextTransactions,
-          purchaseOrders: prev.purchaseOrders.map((p) =>
-            p.id === id
-              ? {
-                  ...p,
-                  status: "entregue",
-                  syncedToStock: syncStock && Boolean(po.materialId),
-                  syncedToFinance: syncFinance,
-                }
-              : p
-          ),
+        newMov = {
+          id: generateId("mov"),
+          materialId: po.materialId,
+          projectId: po.projectId,
+          type: "entrada",
+          qty: po.qty,
+          date: todayISO(),
+          responsible: cur.company.ownerName,
+          unitCost: po.qty > 0 ? po.totalAmount / po.qty : undefined,
+          notes: `Entrega ${po.code}`,
         };
-      });
+        nextMovements = [newMov, ...cur.materialMovements];
+      }
+
+      let nextTransactions = cur.transactions;
+      let newTx: FinancialTransaction | undefined;
+      if (syncFinance) {
+        const supName = cur.suppliers.find((s) => s.id === po.supplierId)?.name;
+        newTx = {
+          id: generateId("fin"),
+          projectId: po.projectId,
+          type: "saida",
+          category: "materiais",
+          description: `Compra ${po.code} — ${po.description}`,
+          amount: po.totalAmount,
+          dueDate: todayISO(),
+          status: "pendente",
+          supplierOrClient: supName,
+          documentRef: po.code,
+        };
+        nextTransactions = [newTx, ...cur.transactions];
+      }
+
+      const poPatch: Partial<PurchaseOrder> = {
+        status: "entregue",
+        syncedToStock: syncStock && Boolean(po.materialId),
+        syncedToFinance: syncFinance,
+      };
+
+      setState((prev) => ({
+        ...prev,
+        materials: nextMaterials,
+        materialMovements: nextMovements,
+        transactions: nextTransactions,
+        purchaseOrders: prev.purchaseOrders.map((p) => (p.id === id ? { ...p, ...poPatch } : p)),
+      }));
+
+      persistUpdate("purchaseOrders", id, poPatch);
+      if (updatedMat) {
+        persistUpdate("materials", updatedMat.id, {
+          availableQty: updatedMat.availableQty,
+          lastUpdated: updatedMat.lastUpdated,
+        });
+      }
+      if (newMov) persistInsert("materialMovements", newMov);
+      if (newTx) persistInsert("transactions", newTx);
+
       notify("Pedido marcado como entregue e integrado ao estoque/financeiro.");
     },
-    [notify]
+    [notify, persistInsert, persistUpdate]
   );
 
   // Documents
   const addDocument = useCallback(
     (data: Omit<ProjectDocument, "id">) => {
-      setState((prev) => ({
-        ...prev,
-        documents: [{ ...data, id: generateId("doc") }, ...prev.documents],
-      }));
+      const doc: ProjectDocument = { ...data, id: generateId("doc") };
+      setState((prev) => ({ ...prev, documents: [doc, ...prev.documents] }));
+      persistInsert("documents", doc);
       notify("Documento arquivado.");
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   const updateDocument = useCallback(
@@ -867,9 +1064,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         documents: prev.documents.map((d) => (d.id === id ? { ...d, ...patch } : d)),
       }));
+      persistUpdate("documents", id, patch);
       notify("Documento atualizado.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   const deleteDocument = useCallback(
@@ -878,21 +1076,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         documents: prev.documents.filter((d) => d.id !== id),
       }));
+      persistDelete("documents", id);
       notify("Documento excluído.", "info");
     },
-    [notify]
+    [notify, persistDelete]
   );
 
   // Occurrences & Announcements
   const addOccurrence = useCallback(
     (data: Omit<Occurrence, "id">) => {
-      setState((prev) => ({
-        ...prev,
-        occurrences: [{ ...data, id: generateId("occ") }, ...prev.occurrences],
-      }));
+      const occ: Occurrence = { ...data, id: generateId("occ") };
+      setState((prev) => ({ ...prev, occurrences: [occ, ...prev.occurrences] }));
+      persistInsert("occurrences", occ);
       notify("Ocorrência registrada.");
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   const updateOccurrence = useCallback(
@@ -901,20 +1099,20 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         occurrences: prev.occurrences.map((o) => (o.id === id ? { ...o, ...patch } : o)),
       }));
+      persistUpdate("occurrences", id, patch);
       notify("Ocorrência atualizada.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   const addAnnouncement = useCallback(
     (data: Omit<ClientAnnouncement, "id">) => {
-      setState((prev) => ({
-        ...prev,
-        announcements: [{ ...data, id: generateId("com") }, ...prev.announcements],
-      }));
+      const item: ClientAnnouncement = { ...data, id: generateId("com") };
+      setState((prev) => ({ ...prev, announcements: [item, ...prev.announcements] }));
+      persistInsert("announcements", item);
       notify("Comunicado publicado no Portal do Cliente.");
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   const deleteAnnouncement = useCallback(
@@ -923,21 +1121,21 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         announcements: prev.announcements.filter((a) => a.id !== id),
       }));
+      persistDelete("announcements", id);
       notify("Comunicado removido.", "info");
     },
-    [notify]
+    [notify, persistDelete]
   );
 
   // Reports
   const addSavedReport = useCallback(
     (data: Omit<SavedReport, "id">) => {
-      setState((prev) => ({
-        ...prev,
-        savedReports: [{ ...data, id: generateId("rep") }, ...prev.savedReports],
-      }));
+      const rep: SavedReport = { ...data, id: generateId("rep") };
+      setState((prev) => ({ ...prev, savedReports: [rep, ...prev.savedReports] }));
+      persistInsert("savedReports", rep);
       notify("Relatório salvo no histórico.");
     },
-    [notify]
+    [notify, persistInsert]
   );
 
   const updateSavedReport = useCallback(
@@ -946,44 +1144,63 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         ...prev,
         savedReports: prev.savedReports.map((r) => (r.id === id ? { ...r, ...patch } : r)),
       }));
+      persistUpdate("savedReports", id, patch);
       notify("Relatório atualizado.");
     },
-    [notify]
+    [notify, persistUpdate]
   );
 
   // WhatsApp & AI
-  const addWhatsappMessage = useCallback((data: Omit<WhatsappMessage, "id" | "createdAt">) => {
-    setState((prev) => ({
-      ...prev,
-      whatsappMessages: [
-        ...prev.whatsappMessages,
-        { ...data, id: generateId("wa"), createdAt: new Date().toISOString() },
-      ],
-    }));
-  }, []);
+  const addWhatsappMessage = useCallback(
+    (data: Omit<WhatsappMessage, "id" | "createdAt">) => {
+      const msg: WhatsappMessage = {
+        ...data,
+        id: generateId("wa"),
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({ ...prev, whatsappMessages: [...prev.whatsappMessages, msg] }));
+      persistInsert("whatsappMessages", msg);
+    },
+    [persistInsert]
+  );
 
-  const addAiMessage = useCallback((data: Omit<AiChatMessage, "id" | "createdAt">) => {
-    setState((prev) => ({
-      ...prev,
-      aiHistory: [
-        ...prev.aiHistory,
-        { ...data, id: generateId("ai"), createdAt: new Date().toISOString() },
-      ],
-    }));
-  }, []);
+  const addAiMessage = useCallback(
+    (data: Omit<AiChatMessage, "id" | "createdAt">) => {
+      const msg: AiChatMessage = {
+        ...data,
+        id: generateId("ai"),
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => ({ ...prev, aiHistory: [...prev.aiHistory, msg] }));
+      persistInsert("aiHistory", msg);
+    },
+    [persistInsert]
+  );
 
-  const clearAiHistory = useCallback((agent?: string) => {
-    setState((prev) => ({
-      ...prev,
-      aiHistory: agent ? prev.aiHistory.filter((m) => m.agent !== agent) : [],
-    }));
-  }, []);
+  const clearAiHistory = useCallback(
+    (agent?: string) => {
+      const toDelete = agent
+        ? stateRef.current.aiHistory.filter((m) => m.agent === agent)
+        : stateRef.current.aiHistory;
+      setState((prev) => ({
+        ...prev,
+        aiHistory: agent ? prev.aiHistory.filter((m) => m.agent !== agent) : [],
+      }));
+      for (const m of toDelete) {
+        persistDelete("aiHistory", m.id);
+      }
+    },
+    [persistDelete]
+  );
 
   return (
     <StoreContext.Provider
       value={{
         state,
         currentUser,
+        supabaseStatus,
+        refreshHealth,
+        refreshWorkspace,
         activeModule,
         setActiveModule,
         selectedProjectId,

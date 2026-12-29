@@ -126,14 +126,14 @@ export const MANUAL_SECTIONS: {
     ],
   },
   {
-    title: "12. Relatórios, backup e banco de dados futuro",
+    title: "12. Relatórios, backup e banco de dados na nuvem",
     intro:
-      "Exporte informações gerenciais e mantenha cópias de segurança enquanto prepara o banco definitivo.",
+      "Exporte informações gerenciais e mantenha cópias de segurança enquanto os dados permanecem salvos no Supabase.",
     bullets: [
       "8 modelos de relatório: Executivo, Gerencial, Diário de Obra, Financeiro, Cronograma, Materiais, Equipe e Fotográfico.",
       "Gere resumo executivo com IA, salve no histórico, libere ao Portal do Cliente, baixe em CSV ou exporte em PDF.",
       "Em 'Configurações e planos', use 'Exportar JSON' para salvar backup completo e 'Importar backup' para restaurar ou migrar seus dados.",
-      "Todos os dados ficam salvos localmente neste navegador até que você decida conectar um banco de dados em nuvem (PostgreSQL, Firestore ou outro backend).",
+      "Todos os registros ficam sincronizados no Supabase (PostgreSQL) com autenticação e isolamento por construtora (RLS).",
     ],
   },
 ];
