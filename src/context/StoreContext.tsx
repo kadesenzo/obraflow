@@ -169,14 +169,32 @@ async function apiRequest<T = unknown>(
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
-  const res = await fetch(url, {
-    method: options.method || "GET",
-    headers,
-    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-  });
-  const data = await res.json().catch(() => ({}));
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      method: options.method || "GET",
+      headers,
+      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    });
+  } catch {
+    throw new Error(
+      "Sem conexão com o servidor do aplicativo. Recarregue a página e tente novamente."
+    );
+  }
+  const contentType = res.headers.get("content-type") || "";
+  const isJson = contentType.includes("application/json");
+  const data = isJson ? await res.json().catch(() => ({})) : {};
   if (!res.ok) {
-    const err = new Error(data?.error || "Erro ao sincronizar com o banco de dados.");
+    const serverError =
+      data && typeof data.error === "string" && data.error.trim().length > 0
+        ? data.error.trim()
+        : "";
+    const message =
+      serverError ||
+      (isJson
+        ? `Erro ao comunicar com o banco de dados (HTTP ${res.status}).`
+        : `Resposta inesperada do servidor (HTTP ${res.status}). Recarregue a página ou tente novamente.`);
+    const err = new Error(message);
     (err as Error & { code?: string; status?: number }).code = data?.code;
     (err as Error & { code?: string; status?: number }).status = res.status;
     throw err;

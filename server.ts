@@ -477,10 +477,17 @@ function handleSupabaseError(res: express.Response, err: unknown) {
     return;
   }
 
+  const errObj = err && typeof err === "object" ? (err as { message?: unknown; code?: unknown; name?: unknown; status?: unknown }) : null;
   const rawMsg =
-    err && typeof err === "object" && "message" in err
-      ? String((err as { message?: string }).message)
-      : "Erro ao comunicar com o banco de dados Supabase.";
+    errObj && typeof errObj.message === "string" && errObj.message.trim().length > 0
+      ? errObj.message.trim()
+      : "";
+  const rawCode =
+    errObj && errObj.code !== undefined && errObj.code !== null
+      ? String(errObj.code).trim()
+      : "";
+  const rawName =
+    errObj && typeof errObj.name === "string" ? errObj.name.trim() : "";
 
   if (/Invalid login credentials/i.test(rawMsg)) {
     res.status(401).json({ error: "E-mail ou senha incorretos." });
@@ -489,6 +496,31 @@ function handleSupabaseError(res: express.Response, err: unknown) {
   if (/Email not confirmed/i.test(rawMsg)) {
     res.status(401).json({
       error: "Confirme seu e-mail antes de entrar (ou desative a confirmação de e-mail no painel do Supabase Auth).",
+    });
+    return;
+  }
+  if (/rate limit|over_email_send_rate_limit/i.test(rawMsg) || rawCode === "over_email_send_rate_limit") {
+    res.status(429).json({
+      error:
+        "Limite de envio de e-mails do Supabase atingido. Aguarde alguns minutos ou desative 'Confirm email' em Authentication > Providers > Email no Supabase.",
+    });
+    return;
+  }
+  if (/Unable to validate email|email_address_invalid/i.test(rawMsg) || rawCode === "email_address_invalid") {
+    res.status(400).json({ error: "Endereço de e-mail inválido. Use um e-mail real." });
+    return;
+  }
+  if (/Database error saving new user/i.test(rawMsg)) {
+    res.status(500).json({
+      error:
+        "Erro no banco ao criar a conta. Reexecute o arquivo supabase/schema.sql completo no SQL Editor do Supabase (verifique se o bloco da função handle_new_user rodou sem erro).",
+    });
+    return;
+  }
+  if (rawCode === "PGRST116" || /Cannot coerce the result to a single JSON object/i.test(rawMsg)) {
+    res.status(404).json({
+      error:
+        "Perfil da construtora não encontrado para este login. Se a conta foi criada antes do SQL, exclua o usuário em Authentication > Users e cadastre novamente.",
     });
     return;
   }
@@ -504,9 +536,21 @@ function handleSupabaseError(res: express.Response, err: unknown) {
     res.status(403).json({ error: "Permissão negada para esta ação." });
     return;
   }
+  if (/fetch failed|ENOTFOUND|ECONNREFUSED|ETIMEDOUT|network/i.test(rawMsg)) {
+    res.status(502).json({
+      error:
+        "Não foi possível conectar ao servidor do Supabase. Verifique se SUPABASE_URL está correta em Settings > Secrets.",
+    });
+    return;
+  }
 
-  console.error("[BuildFlow Supabase Error]", rawMsg);
-  res.status(500).json({ error: rawMsg });
+  console.error("[BuildFlow Supabase Error]", { name: rawName, code: rawCode, msg: rawMsg });
+  const fallback =
+    rawMsg ||
+    (rawCode ? `Erro retornado pelo Supabase (código: ${rawCode}).` : "") ||
+    (rawName ? `Erro retornado pelo Supabase (${rawName}).` : "") ||
+    "Erro inesperado ao comunicar com o Supabase. Verifique Settings > Secrets e tente novamente.";
+  res.status(500).json({ error: fallback });
 }
 
 async function resolveAuthedUser(
@@ -640,11 +684,25 @@ async function startServer() {
   app.get("/api/health", async (_req, res) => {
     const supabaseConfigured = getSupabaseEnv().configured;
     let schemaReady = false;
+    const missingTables: string[] = [];
     if (supabaseConfigured) {
       try {
         const supabase = createSupabaseClient();
-        const { error } = await supabase.from("companies").select("id").limit(0);
-        schemaReady = !isSchemaMissingError(error);
+        const requiredTables = [
+          "companies",
+          "profiles",
+          ...Object.values(ENTITY_REGISTRY).map((c) => c.table),
+        ];
+        const checks = await Promise.all(
+          requiredTables.map(async (tbl) => {
+            const { error } = await supabase.from(tbl).select("id").limit(0);
+            return { tbl, missing: isSchemaMissingError(error) };
+          })
+        );
+        for (const c of checks) {
+          if (c.missing) missingTables.push(c.tbl);
+        }
+        schemaReady = missingTables.length === 0;
       } catch {
         schemaReady = false;
       }
@@ -654,6 +712,7 @@ async function startServer() {
       aiConfigured: Boolean(process.env.GEMINI_API_KEY),
       supabaseConfigured,
       schemaReady,
+      missingTables,
     });
   });
 
@@ -1300,6 +1359,29 @@ async function startServer() {
       handleAiError(res, err);
     }
   });
+
+  // Ensure unknown /api/* routes and Express errors always return JSON
+  app.use("/api", (_req, res) => {
+    res.status(404).json({ error: "Rota da API não encontrada." });
+  });
+
+  app.use(
+    (
+      err: unknown,
+      _req: express.Request,
+      res: express.Response,
+      _next: express.NextFunction
+    ) => {
+      const msg =
+        err instanceof Error && err.message
+          ? err.message
+          : "Erro interno no servidor.";
+      console.error("[BuildFlow Server Error]", msg);
+      if (!res.headersSent) {
+        res.status(500).json({ error: msg });
+      }
+    }
+  );
 
   // Mount Vite or static dist
   if (!isProduction) {
